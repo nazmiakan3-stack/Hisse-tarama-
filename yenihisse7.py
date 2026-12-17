@@ -30,7 +30,6 @@ try:
     import requests
     import yfinance as yf
     import pandas as pd
-    import pandas_ta as ta
 except ModuleNotFoundError as e:
     print(f"\n❌ Eksik kütüphane: {e}")
     print("Kurulum: pip install requests yfinance pandas pandas-ta python-dotenv\n")
