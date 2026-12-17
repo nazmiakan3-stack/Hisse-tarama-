@@ -1,6 +1,5 @@
 requests
 yfinance
 pandas
-pandas-ta
 httpx
 python-dotenv
