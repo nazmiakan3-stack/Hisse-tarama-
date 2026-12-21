@@ -4,13 +4,12 @@
 BIST Bot – Profesyonel Sanal Portföy (TEK DOSYA)
 ================================================
 - 4 Strateji: DIP, BB, BREAKOUT, MOMENTUM
+- Sadece ALIM yönlü hacim (yeşil mum + yükseliş)
 - 20.000 ₺ sanal cüzdan
-- Risk bazlı pozisyon büyüklüğü (%1.5 risk)
-- Hafta içi 09:00-18:00 + resmi tatil hariç
-- Yüksek hacim + momentum → satmama
-- %2 kâr → SL girişe (zarar etmeme)
-- SQLite kalıcı portföy
-- Telegram bildirimleri
+- Risk bazlı pozisyon (%1.5)
+- Hafta içi 09:00-18:00 + tatil hariç
+- %2 kâr → SL girişe
+- SQLite + Telegram
 """
 
 import os
@@ -25,11 +24,11 @@ from typing import List, Dict, Any, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 
-# ===================== KÜTÜPHANELER =====================
 try:
     import requests
     import yfinance as yf
     import pandas as pd
+    import pandas_ta as ta
 except ModuleNotFoundError as e:
     print(f"\n❌ Eksik kütüphane: {e}")
     print("Kurulum: pip install requests yfinance pandas pandas-ta python-dotenv\n")
@@ -41,7 +40,6 @@ try:
 except ImportError:
     pass
 
-# ===================== AYARLAR =====================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "1734551753")
 
@@ -78,7 +76,6 @@ HOLIDAYS_FULL = {
 }
 HALF_DAY_HOLIDAYS = {"2026-03-19", "2026-05-26", "2026-10-28"}
 
-# ===================== LOGGING =====================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -90,7 +87,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("BISTBot")
 
-# ===================== TELEGRAM =====================
 def send_telegram(message: str) -> bool:
     if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
         print(f"\n[TELEGRAM MOCK]\n{message}\n")
@@ -109,7 +105,6 @@ def send_telegram(message: str) -> bool:
         logger.warning(f"Telegram hata: {e}")
         return False
 
-# ===================== İŞLEM SAATİ =====================
 def is_trading_time(now: datetime = None) -> bool:
     if now is None:
         now = datetime.now(TZ)
@@ -129,7 +124,6 @@ def is_scan_time(now: datetime = None) -> bool:
         now = datetime.now(TZ)
     return now.strftime("%H:%M") in SCAN_TIMES
 
-# ===================== VERİ & STRATEJİ =====================
 FULL_BIST_LIST = [
     "A1CAP","AAVTUR","ACSEL","ADEL","ADESE","AEFES","AFYON","AGESA","AGHOL","AGROT",
     "AHGAZ","AKCNS","AKENR","AKFGY","AKFYE","AKGRT","AKMGY","AKSA","AKSEN","AKSGY",
@@ -185,8 +179,7 @@ FULL_BIST_LIST = [
     "AKBNK","ALARK","ASELS","ASTOR","BIMAS","BRSAN","DOAS","EKGYO","ENKAI","EREGL",
     "FROTO","GARAN","GUBRF","HEKTS","ISCTR","KCHOL","KONTR","KOZAL","KRDMD","ODAS",
     "OYAKC","PETKM","PGSUS","SAHOL","SASA","SISE","TCELL","THYAO","TOASO","TUPRS",
-]
-def get_all_tickers() -> List[str]:
+]def get_all_tickers() -> List[str]:
     try:
         url = "https://www.isyatirim.com.tr/_layouts/15/IsYatirim.Website/Common/Data.aspx/HisseTeknikVeriler"
         res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
@@ -237,7 +230,7 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
             return None
         k_col = next((c for c in stoch.columns if "STOCHk" in c), None)
         stoch_k = float(stoch[k_col].iloc[-1])
-        stoch_alimda = stoch_k < 20 or stoch_k < 35
+        stoch_alimda = stoch_k < 25
 
         bb = df_daily.ta.bbands(length=20, std=2)
         bb_destek = False
@@ -256,21 +249,30 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
         above_ema20 = last_close > float(ema20.iloc[-1]) if ema20 is not None else False
         above_ema50 = last_close > float(ema50.iloc[-1]) if ema50 is not None else False
 
-        # STRATEJİLER
+        # Alım / satım yönü
+        last_open = float(df_daily["Open"].iloc[-1])
+        green_candle = last_close > last_open
+        bullish_volume = green_candle and change_pct > 0
+
+        # STRATEJİLER — sadece ALIM yönlü hacim
         strateji_dip = (
             rsi_d < RSI_DAILY_MAX and rsi_w < RSI_WEEKLY_MAX and stoch_alimda
-            and hacim_tl >= MIN_VOLUME_TL_DIP and rvol >= MIN_RVOL and change_pct > 0
+            and hacim_tl >= MIN_VOLUME_TL_DIP and rvol >= MIN_RVOL
+            and bullish_volume
         )
         strateji_bb = (
-            bb_destek and rvol_5 >= 1.2 and hacim_tl >= BB_VOLUME_MIN and change_pct > -1
+            bb_destek and rvol_5 >= 1.2 and hacim_tl >= BB_VOLUME_MIN
+            and bullish_volume
         )
         strateji_breakout = (
             rvol >= BREAKOUT_RVOL_MIN and hacim_tl >= BREAKOUT_VOLUME_MIN
             and change_pct >= 3.0 and above_ema20 and above_ema50
+            and green_candle
         )
         strateji_momentum = (
             change_pct >= 5.0 and rvol >= 2.0 and hacim_tl >= 25_000_000
             and 50 < rsi_d < 75
+            and green_candle
         )
 
         if not (strateji_dip or strateji_bb or strateji_breakout or strateji_momentum):
@@ -316,8 +318,7 @@ def scan_symbols(symbols: List[str], max_workers: int = 6) -> List[Dict]:
     priority = {"DIP": 4, "BB": 3, "BREAKOUT": 2, "MOMENTUM": 1}
     results.sort(key=lambda x: (priority.get(x["primary_strategy"], 0), x["rvol"]), reverse=True)
     return results
-    # ===================== PORTFÖY (SQLite) =====================
-class PortfolioManager:
+    class PortfolioManager:
     def __init__(self):
         self.db_path = DB_PATH
         self._init_db()
@@ -497,7 +498,6 @@ class PortfolioManager:
 
 portfolio = PortfolioManager()
 
-# ===================== TARAMA =====================
 def run_scan(label: str = "TARAMA"):
     now_str = datetime.now(TZ).strftime("%H:%M:%S")
     logger.info(f"[{now_str}] {label} başlıyor...")
@@ -531,7 +531,6 @@ def run_scan(label: str = "TARAMA"):
     logger.info(f"Bitti → Sinyal: {len(results)} | Alım adayı: {len(buy_list)}")
     return results
 
-# ===================== ANA DÖNGÜ =====================
 def main():
     logger.info("=" * 50)
     logger.info(f"BIST Bot başlıyor | Sermaye: {INITIAL_CAPITAL:,.0f} ₺")
@@ -545,7 +544,7 @@ def main():
         f"🎯 Risk/İşlem: %{RISK_PER_TRADE_PCT}\n"
         f"🕐 İşlem: {TRADING_START}-{TRADING_END} (tatil hariç)\n"
         f"⏰ Tarama: {' | '.join(SCAN_TIMES)}\n"
-        "🚀 Aktif..."
+        "🚀 Aktif (sadece ALIM yönlü hacim)..."
     )
 
     try:
