@@ -3,8 +3,9 @@
 """
 BIST Bot – Profesyonel Sanal Portföy (TEK DOSYA)
 ================================================
-- 4 Strateji: DIP, BB, BREAKOUT, MOMENTUM
-- Sadece ALIM yönlü hacim (yeşil mum + yükseliş)
+- 5 Strateji: DUSEN_KIRILIM, DIP, BB, BREAKOUT, MOMENTUM
+- Aylık, haftalık ve günlükte dipte düşen kırılım taraması
+- Sadece ALIM yönlü hacim (yeşil mum + +% yükseliş + güçlü kapanış)
 - 20.000 ₺ sanal cüzdan
 - Risk bazlı pozisyon (%1.5)
 - Hafta içi 09:00-18:00 + tatil hariç
@@ -57,6 +58,7 @@ MIN_RVOL_MOMENTUM    = 2.0
 BREAKOUT_RVOL_MIN    = 1.8
 BREAKOUT_VOLUME_MIN  = 15_000_000
 BB_VOLUME_MIN        = 8_000_000
+STRONG_CLOSE_RATIO   = 0.60
 
 TZ = ZoneInfo("Europe/Istanbul")
 SCAN_TIMES    = ["09:50", "10:10", "17:45", "23:00"]
@@ -69,12 +71,18 @@ LOG_DIR  = BASE_DIR / "logs"
 LOG_DIR.mkdir(exist_ok=True)
 
 HOLIDAYS_FULL = {
-    "2026-01-01", "2026-03-20", "2026-03-21", "2026-03-22",
-    "2026-04-23", "2026-05-01", "2026-05-19",
-    "2026-05-27", "2026-05-28", "2026-05-29", "2026-05-30",
-    "2026-07-15", "2026-08-30", "2026-10-29",
+    "2027-01-01",
+    "2027-03-09", "2027-03-10", "2027-03-11",
+    "2027-04-23",
+    "2027-05-17", "2027-05-18", "2027-05-19",
+    "2027-07-15",
+    "2027-08-30",
+    "2027-10-29",
 }
-HALF_DAY_HOLIDAYS = {"2026-03-19", "2026-05-26", "2026-10-28"}
+HALF_DAY_HOLIDAYS = {
+    "2027-03-08",
+    "2027-10-28",
+}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -86,6 +94,7 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("BISTBot")
+
 
 def send_telegram(message: str) -> bool:
     if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
@@ -105,6 +114,7 @@ def send_telegram(message: str) -> bool:
         logger.warning(f"Telegram hata: {e}")
         return False
 
+
 def is_trading_time(now: datetime = None) -> bool:
     if now is None:
         now = datetime.now(TZ)
@@ -119,10 +129,12 @@ def is_trading_time(now: datetime = None) -> bool:
         return TRADING_START <= current < "13:00"
     return TRADING_START <= current <= TRADING_END
 
+
 def is_scan_time(now: datetime = None) -> bool:
     if now is None:
         now = datetime.now(TZ)
     return now.strftime("%H:%M") in SCAN_TIMES
+
 
 FULL_BIST_LIST = [
     "A1CAP","AAVTUR","ACSEL","ADEL","ADESE","AEFES","AFYON","AGESA","AGHOL","AGROT",
@@ -180,6 +192,8 @@ FULL_BIST_LIST = [
     "FROTO","GARAN","GUBRF","HEKTS","ISCTR","KCHOL","KONTR","KOZAL","KRDMD","ODAS",
     "OYAKC","PETKM","PGSUS","SAHOL","SASA","SISE","TCELL","THYAO","TOASO","TUPRS",
 ]
+
+
 def get_all_tickers() -> List[str]:
     try:
         url = "https://www.isyatirim.com.tr/_layouts/15/IsYatirim.Website/Common/Data.aspx/HisseTeknikVeriler"
@@ -194,43 +208,114 @@ def get_all_tickers() -> List[str]:
         logger.warning(f"Canlı liste alınamadı: {e}")
     return sorted(list(set(FULL_BIST_LIST)))
 
-def fetch_ohlcv(symbol: str, period: str = "6mo", interval: str = "1d") -> Optional[pd.DataFrame]:
+
+def fetch_ohlcv(symbol: str, period: str = "6mo", interval: str = "1d", min_rows: int = 30) -> Optional[pd.DataFrame]:
     try:
         t = yf.Ticker(f"{symbol}.IS")
         df = t.history(period=period, interval=interval, auto_adjust=True)
-        if df is None or df.empty or len(df) < 30:
+        if df is None or df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+        if len(df) < min_rows:
             return None
         return df
     except Exception:
         return None
 
+
+def _safe_last(series: Optional[pd.Series]) -> Optional[float]:
+    if series is None or series.empty:
+        return None
+    val = series.iloc[-1]
+    if pd.isna(val):
+        return None
+    return float(val)
+
+
+def is_downtrend_broken(df: Optional[pd.DataFrame], lookback: int = 16) -> bool:
+    """
+    Son 'lookback' bar içindeki alçalan tepe yapısının (ikinci tepe < ilk tepe)
+    son kapanış tarafından yukarı kırılıp kırılmadığını kontrol eder.
+    """
+    if df is None or len(df) < lookback + 2:
+        return False
+
+    recent = df.iloc[-(lookback + 1):-1]
+    highs = recent["High"].values
+    closes = recent["Close"].values
+    last_close = float(df["Close"].iloc[-1])
+
+    mid = len(highs) // 2
+    if mid < 2:
+        return False
+
+    first_peak = float(highs[:mid].max())
+    second_peak = float(highs[mid:].max())
+
+    if second_peak >= first_peak:
+        return False
+
+    prev_close = float(closes[-1])
+    return prev_close <= second_peak and last_close > second_peak
+
+
 def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
     try:
-        df_daily = fetch_ohlcv(symbol, "6mo", "1d")
-        df_weekly = fetch_ohlcv(symbol, "1y", "1wk")
-        if df_daily is None or df_weekly is None or len(df_daily) < 40:
+        df_daily = fetch_ohlcv(symbol, "6mo", "1d", min_rows=40)
+        df_weekly = fetch_ohlcv(symbol, "2y", "1wk", min_rows=20)
+        df_monthly = fetch_ohlcv(symbol, "5y", "1mo", min_rows=15)
+        if df_daily is None or df_weekly is None or df_monthly is None:
             return None
 
         last_close = float(df_daily["Close"].iloc[-1])
         prev_close = float(df_daily["Close"].iloc[-2])
+        if prev_close <= 0:
+            return None
         change_pct = ((last_close - prev_close) / prev_close) * 100
+
+        last_open = float(df_daily["Open"].iloc[-1])
+        last_high = float(df_daily["High"].iloc[-1])
+        last_low = float(df_daily["Low"].iloc[-1])
+        candle_range = last_high - last_low
+
+        green_candle = last_close > last_open
+        positive_day = change_pct > 0
+        strong_close = (
+            ((last_close - last_low) / candle_range) >= STRONG_CLOSE_RATIO
+            if candle_range > 0 else True
+        )
+
+        # Sadece alım yönlü (+% yükseliş, yeşil mum ve satış baskısı yemeyen kapanış)
+        if not (green_candle and positive_day and strong_close):
+            return None
+
+        bullish_volume = True
 
         last_volume = float(df_daily["Volume"].iloc[-1])
         hacim_tl = last_volume * last_close
 
-        avg_vol_5 = df_daily["Volume"].iloc[-6:-1].mean()
-        rvol_5 = last_volume / avg_vol_5 if avg_vol_5 > 0 else 0
-        avg_vol_10 = df_daily["Volume"].iloc[-11:-1].mean()
-        rvol = last_volume / avg_vol_10 if avg_vol_10 > 0 else 0
+        avg_vol_5 = float(df_daily["Volume"].iloc[-6:-1].mean())
+        rvol_5 = last_volume / avg_vol_5 if avg_vol_5 > 0 else 0.0
+        avg_vol_10 = float(df_daily["Volume"].iloc[-11:-1].mean())
+        rvol = last_volume / avg_vol_10 if avg_vol_10 > 0 else 0.0
 
-        rsi_d = float(df_daily.ta.rsi(length=14).iloc[-1])
-        rsi_w = float(df_weekly.ta.rsi(length=14).iloc[-1])
+        rsi_d = _safe_last(df_daily.ta.rsi(length=14))
+        rsi_w = _safe_last(df_weekly.ta.rsi(length=14))
+        rsi_m = _safe_last(df_monthly.ta.rsi(length=14))
+        if rsi_d is None or rsi_w is None:
+            return None
 
         stoch = df_daily.ta.stoch(k=14, d=3, smooth_k=3)
         if stoch is None or stoch.empty:
             return None
         k_col = next((c for c in stoch.columns if "STOCHk" in c), None)
-        stoch_k = float(stoch[k_col].iloc[-1])
+        if not k_col:
+            return None
+        stoch_k = _safe_last(stoch[k_col])
+        if stoch_k is None:
+            return None
         stoch_alimda = stoch_k < 25
 
         bb = df_daily.ta.bbands(length=20, std=2)
@@ -238,24 +323,34 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
         if bb is not None and not bb.empty:
             lower_col = next((c for c in bb.columns if "BBL" in c), None)
             if lower_col:
-                bb_lower = float(bb[lower_col].iloc[-1])
-                bb_destek = last_close <= (bb_lower * 1.03) and last_close >= (bb_lower * 0.97)
+                bb_lower = _safe_last(bb[lower_col])
+                if bb_lower is not None and bb_lower > 0:
+                    bb_destek = (bb_lower * 0.97) <= last_close <= (bb_lower * 1.03)
 
-        atr_val = float(df_daily.ta.atr(length=14).iloc[-1])
+        atr_val = _safe_last(df_daily.ta.atr(length=14))
+        if atr_val is None or atr_val <= 0:
+            return None
         stop_loss = max(0.01, last_close - 1.5 * atr_val)
         take_profit = last_close + 3.0 * atr_val
 
-        ema20 = df_daily.ta.ema(length=20)
-        ema50 = df_daily.ta.ema(length=50)
-        above_ema20 = last_close > float(ema20.iloc[-1]) if ema20 is not None else False
-        above_ema50 = last_close > float(ema50.iloc[-1]) if ema50 is not None else False
+        ema20_val = _safe_last(df_daily.ta.ema(length=20))
+        ema50_val = _safe_last(df_daily.ta.ema(length=50))
+        above_ema20 = last_close > ema20_val if ema20_val is not None else False
+        above_ema50 = last_close > ema50_val if ema50_val is not None else False
 
-        # Alım / satım yönü
-        last_open = float(df_daily["Open"].iloc[-1])
-        green_candle = last_close > last_open
-        bullish_volume = green_candle and change_pct > 0
+        d_kirilim = is_downtrend_broken(df_daily, lookback=20)
+        w_kirilim = is_downtrend_broken(df_weekly, lookback=16)
+        m_kirilim = is_downtrend_broken(df_monthly, lookback=12)
 
-        # STRATEJİLER — sadece ALIM yönlü hacim
+        dipte_mi = (rsi_d < 45 and rsi_w < 42 and (rsi_m is None or rsi_m < 45))
+        strateji_dusen_kirilim = (
+            dipte_mi
+            and (d_kirilim or w_kirilim or m_kirilim)
+            and hacim_tl >= MIN_VOLUME_TL_DIP
+            and rvol >= MIN_RVOL
+            and bullish_volume
+        )
+
         strateji_dip = (
             rsi_d < RSI_DAILY_MAX and rsi_w < RSI_WEEKLY_MAX and stoch_alimda
             and hacim_tl >= MIN_VOLUME_TL_DIP and rvol >= MIN_RVOL
@@ -268,18 +363,20 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
         strateji_breakout = (
             rvol >= BREAKOUT_RVOL_MIN and hacim_tl >= BREAKOUT_VOLUME_MIN
             and change_pct >= 3.0 and above_ema20 and above_ema50
-            and green_candle
+            and bullish_volume
         )
         strateji_momentum = (
-            change_pct >= 5.0 and rvol >= 2.0 and hacim_tl >= 25_000_000
+            change_pct >= 5.0 and rvol >= MIN_RVOL_MOMENTUM and hacim_tl >= 25_000_000
             and 50 < rsi_d < 75
-            and green_candle
+            and bullish_volume
         )
 
-        if not (strateji_dip or strateji_bb or strateji_breakout or strateji_momentum):
+        if not (strateji_dusen_kirilim or strateji_dip or strateji_bb or strateji_breakout or strateji_momentum):
             return None
 
-        if strateji_dip:
+        if strateji_dusen_kirilim:
+            primary = "DUSEN_KIRILIM"
+        elif strateji_dip:
             primary = "DIP"
         elif strateji_bb:
             primary = "BB"
@@ -287,6 +384,10 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
             primary = "BREAKOUT"
         else:
             primary = "MOMENTUM"
+
+        tf_etiketleri = [
+            etiket for aktif, etiket in [(m_kirilim, "A"), (w_kirilim, "H"), (d_kirilim, "G")] if aktif
+        ]
 
         return {
             "symbol": symbol,
@@ -298,6 +399,8 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
             "hacim_tl": round(hacim_tl, 0),
             "sl": round(stop_loss, 2),
             "tp": round(take_profit, 2),
+            "kirilim_tf": "/".join(tf_etiketleri) if tf_etiketleri else "-",
+            "strateji_dusen_kirilim": strateji_dusen_kirilim,
             "strateji_dip": strateji_dip,
             "strateji_bb": strateji_bb,
             "strateji_breakout": strateji_breakout,
@@ -308,6 +411,7 @@ def analyze_symbol(symbol: str) -> Optional[Dict[str, Any]]:
         logger.debug(f"{symbol}: {e}")
         return None
 
+
 def scan_symbols(symbols: List[str], max_workers: int = 6) -> List[Dict]:
     results = []
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
@@ -316,10 +420,12 @@ def scan_symbols(symbols: List[str], max_workers: int = 6) -> List[Dict]:
             res = fut.result()
             if res:
                 results.append(res)
-    priority = {"DIP": 4, "BB": 3, "BREAKOUT": 2, "MOMENTUM": 1}
+    priority = {"DUSEN_KIRILIM": 5, "DIP": 4, "BB": 3, "BREAKOUT": 2, "MOMENTUM": 1}
     results.sort(key=lambda x: (priority.get(x["primary_strategy"], 0), x["rvol"]), reverse=True)
     return results
-    class PortfolioManager:
+
+
+class PortfolioManager:
     def __init__(self):
         self.db_path = DB_PATH
         self._init_db()
@@ -435,15 +541,15 @@ def scan_symbols(symbols: List[str], max_workers: int = 6) -> List[Dict]:
         closed = []
         with self._conn() as conn:
             for symbol, pos in list(state["positions"].items()):
-                df = fetch_ohlcv(symbol, "10d", "1d")
+                df = fetch_ohlcv(symbol, "10d", "1d", min_rows=5)
                 if df is None or len(df) < 5:
                     continue
                 current = float(df["Close"].iloc[-1])
                 prev = float(df["Close"].iloc[-2])
-                today_chg = ((current - prev) / prev) * 100
+                today_chg = ((current - prev) / prev) * 100 if prev > 0 else 0.0
                 last_vol = float(df["Volume"].iloc[-1])
                 avg5 = float(df["Volume"].iloc[-6:-1].mean())
-                rvol = last_vol / avg5 if avg5 > 0 else 0
+                rvol = last_vol / avg5 if avg5 > 0 else 0.0
                 last3 = df["Close"].iloc[-3:].values
                 is_rising = all(last3[i] <= last3[i+1] for i in range(len(last3)-1))
                 strong_momentum = (rvol >= MIN_RVOL_MOMENTUM and today_chg > 0
@@ -493,19 +599,30 @@ def scan_symbols(symbols: List[str], max_workers: int = 6) -> List[Dict]:
             VALUES (?,?,?,?,?,?,?,?)""",
             (symbol, entry, exit_price, qty, round(pnl, 2), round(pnl_pct, 2),
              reason, datetime.now(TZ).isoformat()))
-        conn.execute("UPDATE portfolio SET cash = cash + ?, updated_at=? WHERE id=1",
-                     (exit_price * qty, datetime.now(TZ).isoformat()))
+        conn.execute(
+            "UPDATE portfolio SET cash = cash + ?, capital = capital + ?, updated_at=? WHERE id=1",
+            (round(exit_price * qty, 2), round(pnl, 2), datetime.now(TZ).isoformat())
+        )
         logger.info(f"KAPANDI → {symbol} | {reason} | {pnl:+.2f}")
+
 
 portfolio = PortfolioManager()
 
-def run_scan(label: str = "TARAMA"):
+
+def run_scan(label: str = "TARAMA", allow_buy: bool = True):
     now_str = datetime.now(TZ).strftime("%H:%M:%S")
     logger.info(f"[{now_str}] {label} başlıyor...")
     symbols = get_all_tickers()
     results = scan_symbols(symbols, max_workers=6)
 
-    buy_list = [r for r in results if r.get("strateji_dip") or r.get("strateji_bb") or r.get("strateji_breakout")]
+    buy_list = [
+        r for r in results
+        if r.get("strateji_dusen_kirilim")
+        or r.get("strateji_dip")
+        or r.get("strateji_bb")
+        or r.get("strateji_breakout")
+        or r.get("strateji_momentum")
+    ]
 
     tarih = datetime.now(TZ).strftime("%d.%m.%Y - %H:%M")
     baslik = "🌙 GECE BÜLTENİ" if "23:00" in label else "GÜN İÇİ"
@@ -514,7 +631,7 @@ def run_scan(label: str = "TARAMA"):
         msg = f"🎯 <b>[SİNYALLER | {baslik}]</b>\n📅 <i>{tarih}</i>\n\n"
         for item in results[:12]:
             msg += (f"🔹 <b>#{item['symbol']}</b> | {item['fiyat']} TL (%+{item['change_pct']})\n"
-                    f"├ Strateji: <b>{item['primary_strategy']}</b>\n"
+                    f"├ Strateji: <b>{item['primary_strategy']}</b> (TF: {item['kirilim_tf']})\n"
                     f"├ Hacim: {item['hacim_tl']:,.0f} | RVOL: {item['rvol']}x\n"
                     f"├ RSI: {item['rsi_d']} | Stoch: {item['stoch_k']}\n"
                     f"├ 🛑 SL: {item['sl']} | 🎯 TP: {item['tp']}\n\n")
@@ -526,11 +643,12 @@ def run_scan(label: str = "TARAMA"):
     else:
         send_telegram(f"ℹ️ <b>{label}</b> — Sinyal yok.")
 
-    if buy_list:
+    if allow_buy and buy_list:
         portfolio.open_positions(buy_list)
     portfolio.update()
     logger.info(f"Bitti → Sinyal: {len(results)} | Alım adayı: {len(buy_list)}")
     return results
+
 
 def main():
     logger.info("=" * 50)
@@ -549,7 +667,7 @@ def main():
     )
 
     try:
-        run_scan("AÇILIŞ TESTİ")
+        run_scan("AÇILIŞ TESTİ", allow_buy=False)
         send_telegram("✅ Açılış tamam. Saatler bekleniyor.")
     except Exception as e:
         logger.exception("Açılış hatası")
@@ -562,7 +680,7 @@ def main():
             hm = now.strftime("%H:%M")
             key = f"{now.strftime('%Y-%m-%d')}_{hm}"
             if is_scan_time(now) and key not in scanned:
-                run_scan(hm)
+                run_scan(hm, allow_buy=True)
                 scanned.add(key)
                 if hm == "23:00":
                     scanned.clear()
@@ -573,6 +691,7 @@ def main():
         except Exception as e:
             logger.exception("Döngü hatası")
             time.sleep(30)
+
 
 if __name__ == "__main__":
     main()
