@@ -179,7 +179,8 @@ FULL_BIST_LIST = [
     "AKBNK","ALARK","ASELS","ASTOR","BIMAS","BRSAN","DOAS","EKGYO","ENKAI","EREGL",
     "FROTO","GARAN","GUBRF","HEKTS","ISCTR","KCHOL","KONTR","KOZAL","KRDMD","ODAS",
     "OYAKC","PETKM","PGSUS","SAHOL","SASA","SISE","TCELL","THYAO","TOASO","TUPRS",
-]def get_all_tickers() -> List[str]:
+]
+def get_all_tickers() -> List[str]:
     try:
         url = "https://www.isyatirim.com.tr/_layouts/15/IsYatirim.Website/Common/Data.aspx/HisseTeknikVeriler"
         res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
