@@ -352,7 +352,8 @@ def scan_symbols(symbols: List[str], max_workers: int = 6) -> List[Dict]:
                 results.append(res)
     priority = {"DIP": 4, "BB": 3, "BREAKOUT": 2, "MOMENTUM": 1}
     results.sort(key=lambda x: (priority.get(x["primary_strategy"], 0), x["rvol"]), reverse=True)
-    return resultsclass PortfolioManager:
+    return results 
+    class PortfolioManager:
     def __init__(self):
         self.db_path = DB_PATH
         self._init_db()
